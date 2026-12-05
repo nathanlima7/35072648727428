@@ -1,3 +1,4 @@
+// delivery.js
 import cron from 'node-cron';
 import { prisma } from './prisma.js';
 import { STATE_MESSAGES } from './utils.js';
@@ -30,6 +31,27 @@ const SEQUENCE_RETURN = [
   'devolvida',
 ];
 
+// ---------------------------------------------------------------
+// Horário de funcionamento do correio
+//
+// Seg-sex: 08:00–11:59 e 14:00–16:59
+//
+// Usado tanto para filtrar o tick quanto (futuramente) para
+// calcular nextRunAt em horário comercial. Exportado para
+// permitir reuso em letters.js se um dia for necessário.
+// ---------------------------------------------------------------
+export function isBusinessHours(now = new Date()) {
+  const dow = now.getDay(); // 0 = domingo, 6 = sábado
+  if (dow === 0 || dow === 6) return false;
+
+  const h = now.getHours();
+  return (h >= 8 && h < 12) || (h >= 14 && h < 17);
+}
+
+// ---------------------------------------------------------------
+// scheduleDelivery — inalterado, exceto o catch silencioso
+// (agora loga, para você ver no Render se algo falhar)
+// ---------------------------------------------------------------
 export async function scheduleDelivery(letterId, estimatedDelivery, opts = {}) {
   const { enderecoExiste = true, vaiExtravirar = false } = opts;
 
@@ -48,19 +70,33 @@ export async function scheduleDelivery(letterId, estimatedDelivery, opts = {}) {
     const runAt = new Date(now + acc);
 
     // upsert idempotente
-    await prisma.deliveryJob.upsert({
-      where: { id: `${letterId}:${status}` },
-      create: {
-        id: `${letterId}:${status}`,
-        letterId,
-        nextRunAt: runAt,
-        nextStatus: status,
-      },
-      update: {},
-    }).catch(() => {});
+    await prisma.deliveryJob
+      .upsert({
+        where: { id: `${letterId}:${status}` },
+        create: {
+          id: `${letterId}:${status}`,
+          letterId,
+          nextRunAt: runAt,
+          nextStatus: status,
+        },
+        update: {},
+      })
+      .catch((e) => {
+        // Antes era silencioso; agora logamos para diagnóstico.
+        // O comportamento (não quebrar a criação da carta) é o mesmo.
+        console.error('[delivery] falha ao agendar job', letterId, status, e.message);
+      });
   }
 }
 
+// ---------------------------------------------------------------
+// tick — processa jobs vencidos
+//
+// Mudanças:
+//  - take 20 → 100 (backlog de fim de semana processa em 1 tick)
+//  - log de auditoria (quantos jobs, quantos sucesso/erro)
+//  - o resto é idêntico (lock otimista, retry via lockedAt null)
+// ---------------------------------------------------------------
 let running = false;
 
 async function tick() {
@@ -75,12 +111,20 @@ async function tick() {
         nextRunAt: { lte: now },
         OR: [{ lockedAt: null }, { lockedAt: { lt: new Date(now.getTime() - 60_000) } }],
       },
-      take: 20,
+      take: 100, // era 20; garante backlog de segunda em 1 tick
       orderBy: { nextRunAt: 'asc' },
     });
 
+    if (!due.length) {
+      // nada a fazer — não loga para não poluir
+      return;
+    }
+
+    let ok = 0;
+    let fail = 0;
+
     for (const job of due) {
-      // Lock otimista
+      // Lock otimista (inalterado)
       const locked = await prisma.deliveryJob.updateMany({
         where: { id: job.id, completed: false, lockedAt: null },
         data: { lockedAt: now },
@@ -93,19 +137,31 @@ async function tick() {
           where: { id: job.id },
           data: { completed: true },
         });
+        ok++;
       } catch (e) {
         console.error('[delivery] erro', job.id, e.message);
         await prisma.deliveryJob.update({
           where: { id: job.id },
           data: { lockedAt: null },
         });
+        fail++;
       }
     }
+
+    console.log(`[delivery] tick: ${due.length} jobs, ${ok} ok, ${fail} falha(s)`);
+  } catch (e) {
+    // Não deixa o cron morrer por erro de query
+    console.error('[delivery] tick falhou:', e.message);
   } finally {
     running = false;
   }
 }
 
+// ---------------------------------------------------------------
+// applyStatus — INALTERADO
+// (mantido igual ao original para não quebrar transferência de
+//  selos, tracking, push, idempotência de status final)
+// ---------------------------------------------------------------
 async function applyStatus(letterId, status) {
   const letter = await prisma.letter.findUnique({
     where: { id: letterId },
@@ -141,12 +197,8 @@ async function applyStatus(letterId, status) {
       const senderName = sender?.username || 'anônimo';
 
       for (const ls of letter.stamps) {
-        // Selo apagado (stampId = null) não pode ser transferido como
-        // referência viva. Os metadados congelados ficam na LetterStamp,
-        // mas o destinatário não ganha uma UserStamp.
         if (!ls.stampId) continue;
 
-        // Verifica se o destinatário já tem esse selo (source = "received")
         const existing = await tx.userStamp.findUnique({
           where: {
             userId_stampId_source: {
@@ -157,7 +209,7 @@ async function applyStatus(letterId, status) {
           },
         });
 
-        if (existing) continue; // regra: duplicado não soma
+        if (existing) continue;
 
         await tx.userStamp.create({
           data: {
@@ -167,12 +219,10 @@ async function applyStatus(letterId, status) {
             source: 'received',
             receivedFrom: senderName,
             receivedAt: new Date(),
-            // Cópia congelada dos dados do selo no momento da entrega.
-            // Sobrevive se o remetente apagar o Stamp depois.
             frozenName: ls.name,
             frozenImagePath: ls.imagePath,
             frozenImageData: ls.imageData,
-            frozenCategory: 'lendario',   // selo autoral é sempre lendário
+            frozenCategory: 'lendario',
             frozenIsCustom: ls.isCustom,
           },
         });
@@ -185,10 +235,41 @@ async function applyStatus(letterId, status) {
     const { notifyTrackingUpdate, notifyLetterDelivered } = await import('./push.js');
     if (status === 'entregue') await notifyLetterDelivered(letterId);
     else await notifyTrackingUpdate(letterId, status);
-  } catch {}
+  } catch (e) {
+    console.error('[delivery] push falhou', e.message);
+  }
 }
 
+// ---------------------------------------------------------------
+// startScheduler — MUDOU
+//
+// Antes: cron a cada 10s, 24/7
+// Agora: cron a cada hora cheia, mas só executa se isBusinessHours
+//
+// Comportamento em produção:
+//  - Seg-sex 08:00 → tick roda
+//  - Seg-sex 09:00 → tick roda
+//  - ...
+//  - Seg-sex 11:00 → tick roda
+//  - Seg-sex 12:00 → isBusinessHours=false → tick NÃO roda
+//  - Seg-sex 13:00 → isBusinessHours=false → tick NÃO roda
+//  - Seg-sex 14:00 → tick roda
+//  - ...
+//  - Seg-sex 16:00 → tick roda
+//  - Seg-sex 17:00 → isBusinessHours=false → tick NÃO roda
+//  - Sáb/dom    → tick NÃO roda
+// ---------------------------------------------------------------
 export function startScheduler() {
-  cron.schedule('*/10 * * * * *', tick, { timezone: 'UTC' });
-  console.log('[delivery] scheduler iniciado');
+  cron.schedule(
+    '0 * * * *',
+    async () => {
+      if (!isBusinessHours()) {
+        return; // correio fechado — não consome Neon
+      }
+      await tick();
+    },
+    { timezone: 'America/Sao_Paulo' }
+  );
+
+  console.log('[delivery] scheduler iniciado: seg-sex 8h-12h e 14h-17h, a cada 1h');
 }
