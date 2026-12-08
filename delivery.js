@@ -45,7 +45,7 @@ export function isBusinessHours(now = new Date()) {
   if (dow === 0 || dow === 6) return false;
 
   const h = now.getHours();
-  return (h >= 8 && h < 12) || (h >= 14 && h < 17);
+  return (h >= 11 && h < 15) || (h >= 17 && h < 20);
 }
 
 // ---------------------------------------------------------------
