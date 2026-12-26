@@ -168,7 +168,7 @@ const SEASONAL_STAMPS = [
     eventName: 'Natal 2026',
   },
 
-  // ============ ANO NOVO 2026/2027 ============
+// ============ ANO NOVO 2026/2027 ============
   // Janela: 26/12/2026 a 09/01/2027
   {
     id: 'anonovo-2026-fogos',
@@ -184,7 +184,7 @@ const SEASONAL_STAMPS = [
   },
   {
     id: 'anonovo-2026-taca',
-    name: 'Selo da Taça Erguida',
+    name: 'Selo da Taça de Suco',
     imagePath: 'seasonal/anonovo-2026-taca.png',
     description: 'Um brinde ao que vem.',
     price: 50,
