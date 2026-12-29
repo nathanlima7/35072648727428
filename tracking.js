@@ -10,7 +10,7 @@ router.get('/:code', async (req, res, next) => {
     const letter = await prisma.letter.findUnique({
       where: { trackingCode: req.params.code },
       include: {
-        sender: { select: { displayAddress: true } },
+        sender: { select: { id: true, displayAddress: true } },
         recipient: { select: { displayAddress: true } },
         events: { orderBy: { createdAt: 'asc' } },
       },
@@ -23,7 +23,26 @@ router.get('/:code', async (req, res, next) => {
       return res.status(400).json({ error: 'Telegramas não possuem rastreamento.' });
     }
 
+    // Quem consulta é o remetente? (para mostrar o botão de busca)
+    // Esta rota é pública; o token, quando enviado, é conferido
+    // sem bloquear a consulta de quem não está logado.
+    let isSender = false;
+    const auth = req.headers.authorization || '';
+    if (auth.startsWith('Bearer ')) {
+      try {
+        const jwt = (await import('jsonwebtoken')).default;
+        const { config } = await import('./config.js');
+        const payload = jwt.verify(auth.slice(7), config.jwt.accessSecret);
+        isSender = payload.sub === letter.senderId;
+      } catch { /* token inválido: consulta continua pública */ }
+    }
+
+    const rescueAttempts = letter.events.filter((ev) => ev.status === 'em_busca').length;
+
     res.json({
+      id: letter.id,
+      isSender,
+      rescueAttempts,
       trackingCode: letter.trackingCode,
       from: letter.sender.displayAddress,
       to: letter.recipientAddress,
