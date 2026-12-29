@@ -1,7 +1,7 @@
 // delivery.js
 import cron from 'node-cron';
 import { prisma } from './prisma.js';
-import { STATE_MESSAGES } from './utils.js';
+import { STATE_MESSAGES, RESCUE_FOUND_CHANCE, RESCUE_MIN_DAYS, RESCUE_MAX_DAYS } from './utils.js';
 
 const SEQUENCE_NORMAL = [
   'postada',
@@ -162,21 +162,29 @@ async function tick() {
 // (mantido igual ao original para não quebrar transferência de
 //  selos, tracking, push, idempotência de status final)
 // ---------------------------------------------------------------
-async function applyStatus(letterId, status) {
+export async function applyStatus(letterId, status) {
   const letter = await prisma.letter.findUnique({
     where: { id: letterId },
     include: { stamps: true },
   });
   if (!letter) return;
 
-  const finais = ['entregue', 'extraviada', 'devolvida'];
+  const finais = ['entregue', 'devolvida'];
   if (finais.includes(letter.status)) return;
+
+  // 'extraviada' NÃO é mais um fim definitivo: a carta pode estar
+  // em busca (em_busca) e ser encontrada (encontrada). Mas os jobs
+  // antigos de uma carta extraviada não devem ressuscitá-la sozinhos:
+  // só os status do fluxo de busca podem sair do extravio.
+  if (letter.status === 'extraviada' && status !== 'em_busca') return;
+  if (letter.status === 'busca_encerrada' && status !== 'em_busca') return;
 
   const patch = { status };
   if (status === 'entregue') patch.deliveredAt = new Date();
   if (status === 'devolvida') patch.returnedAt = new Date();
   if (status === 'endereco_nao_localizado') patch.failureReason = 'endereco_invalido';
   if (status === 'extraviada') patch.failureReason = 'extraviada';
+  if (status === 'encontrada') patch.failureReason = null;
 
   await prisma.$transaction(async (tx) => {
     await tx.letter.update({ where: { id: letterId }, data: patch });
@@ -272,4 +280,59 @@ export function startScheduler() {
   );
 
   console.log('[delivery] scheduler iniciado: seg-sex 8h-12h e 14h-17h, a cada 1h');
+}
+
+// ---------------------------------------------------------------
+// scheduleRescue — agenda o desfecho de uma busca por carta
+// extraviada. O sorteio (encontrada ou não) acontece aqui, no
+// pedido, mas o resultado só aparece quando o prazo da busca
+// vence — a espera faz parte da experiência.
+//
+// Se encontrada: encontrada -> saiu_para_entrega -> entregue
+// (os selos são transferidos na entrega, como numa entrega normal).
+// Se não: busca_encerrada (o remetente pode pedir nova busca,
+// até o limite de tentativas).
+//
+// attempt = número desta tentativa (1, 2, 3...), usado nos ids
+// dos jobs para não colidir com os jobs originais da carta.
+// ---------------------------------------------------------------
+export async function scheduleRescue(letterId, attempt) {
+  const found = Math.random() < RESCUE_FOUND_CHANCE;
+
+  const now = Date.now();
+  let searchMs;
+  if (process.env.DELIVERY_DEV_MODE === 'true') {
+    const min = Number(process.env.DELIVERY_DEV_MIN_SECONDS ?? 10) * 1000;
+    const max = Number(process.env.DELIVERY_DEV_MAX_SECONDS ?? 60) * 1000;
+    searchMs = min + Math.random() * (max - min);
+  } else {
+    const days = RESCUE_MIN_DAYS +
+      Math.floor(Math.random() * (RESCUE_MAX_DAYS - RESCUE_MIN_DAYS + 1));
+    searchMs = days * 24 * 60 * 60 * 1000;
+  }
+
+  const steps = found
+    ? [
+        { status: 'encontrada', at: now + searchMs },
+        { status: 'saiu_para_entrega', at: now + searchMs + 12 * 60 * 60 * 1000 },
+        { status: 'entregue', at: now + searchMs + 24 * 60 * 60 * 1000 },
+      ]
+    : [
+        { status: 'busca_encerrada', at: now + searchMs },
+      ];
+
+  for (const step of steps) {
+    await prisma.deliveryJob.upsert({
+      where: { id: `${letterId}:busca${attempt}:${step.status}` },
+      create: {
+        id: `${letterId}:busca${attempt}:${step.status}`,
+        letterId,
+        nextRunAt: new Date(step.at),
+        nextStatus: step.status,
+      },
+      update: {},
+    });
+  }
+
+  return { found, estimatedAt: new Date(now + searchMs) };
 }
