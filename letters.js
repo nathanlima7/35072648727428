@@ -7,10 +7,12 @@ import {
   generateTrackingCode,
   STATE_MESSAGES,
   LOST_LETTER_CHANCE,
+  RESCUE_COST,
+  RESCUE_MAX_ATTEMPTS,
   buildDisplayAddress,
   validateAddressParts,
 } from './utils.js';
-import { scheduleDelivery } from './delivery.js';
+import { scheduleDelivery, scheduleRescue, applyStatus } from './delivery.js';
 
 const router = Router();
 router.use(requireAuth);
@@ -302,7 +304,10 @@ router.get('/incoming', async (req, res, next) => {
       where: {
         recipientId: req.userId,
         status: {
-          notIn: ['entregue', 'extraviada', 'endereco_nao_localizado', 'devolvida', 'devolvendo_ao_remetente'],
+          // 'extraviada' e 'busca_encerrada' ficam fora (a carta não
+          // está a caminho), mas 'em_busca' e 'encontrada' aparecem:
+          // o destinatário acompanha a busca pelo rastreio.
+          notIn: ['entregue', 'extraviada', 'busca_encerrada', 'endereco_nao_localizado', 'devolvida', 'devolvendo_ao_remetente'],
         },
       },
       orderBy: { sentAt: 'desc' },
@@ -436,6 +441,88 @@ router.post('/:id/read', async (req, res, next) => {
       update: {},
     });
     res.status(204).end();
+  } catch (e) { next(e); }
+});
+
+// ---------------------------------------------------------------
+// POST /api/letters/:id/rescue
+// Solicita uma busca por uma carta extraviada.
+//
+// Regras:
+//  - só o remetente pode pedir (como nos correios de verdade);
+//  - a carta precisa estar 'extraviada' ou 'busca_encerrada'
+//    (busca anterior terminou sem encontrar);
+//  - no máximo RESCUE_MAX_ATTEMPTS buscas por carta — o número
+//    de tentativas é contado pelos eventos 'em_busca' do rastreio,
+//    sem precisar de coluna nova no banco;
+//  - cada busca custa RESCUE_COST gemas.
+// ---------------------------------------------------------------
+router.post('/:id/rescue', async (req, res, next) => {
+  try {
+    const letter = await prisma.letter.findUnique({
+      where: { id: req.params.id },
+      include: { events: { where: { status: 'em_busca' } } },
+    });
+    if (!letter) return res.status(404).json({ error: 'Carta não encontrada.' });
+    if (letter.senderId !== req.userId) {
+      return res.status(403).json({ error: 'Apenas o remetente pode solicitar a busca.' });
+    }
+    if (!['extraviada', 'busca_encerrada'].includes(letter.status)) {
+      return res.status(409).json({ error: 'Esta carta não está extraviada.' });
+    }
+
+    const attempts = letter.events.length;
+    if (attempts >= RESCUE_MAX_ATTEMPTS) {
+      return res.status(409).json({
+        error: 'O limite de buscas por esta carta foi atingido.',
+        attempts,
+        maxAttempts: RESCUE_MAX_ATTEMPTS,
+      });
+    }
+
+    // Cobrança + mudança de status numa transação só:
+    // ou cobra e abre a busca, ou não faz nada.
+    await prisma.$transaction(async (tx) => {
+      const wallet = await tx.wallet.findUnique({ where: { userId: req.userId } });
+      if (!wallet || wallet.balance < RESCUE_COST) {
+        throw Object.assign(
+          new Error(`Saldo insuficiente. A busca custa ${RESCUE_COST} gemas.`),
+          { status: 400 }
+        );
+      }
+
+      await tx.wallet.update({
+        where: { userId: req.userId },
+        data: { balance: { decrement: RESCUE_COST } },
+      });
+
+      await tx.walletTransaction.create({
+        data: {
+          userId: req.userId,
+          type: 'debit',
+          amount: RESCUE_COST,
+          reason: 'Busca por carta extraviada',
+          refType: 'rescue',
+          refId: letter.id,
+        },
+      });
+    });
+
+    // Abre a busca (status + evento de rastreio + notificação)
+    await applyStatus(letter.id, 'em_busca');
+
+    // Agenda o desfecho (encontrada -> entrega, ou busca encerrada)
+    const { estimatedAt } = await scheduleRescue(letter.id, attempts + 1);
+
+    res.json({
+      id: letter.id,
+      trackingCode: letter.trackingCode,
+      status: 'em_busca',
+      attempt: attempts + 1,
+      maxAttempts: RESCUE_MAX_ATTEMPTS,
+      cost: RESCUE_COST,
+      estimatedAt,
+    });
   } catch (e) { next(e); }
 });
 
