@@ -21,6 +21,9 @@ export const TRACKING_STATES = [
   'saiu_para_entrega',
   'entregue',
   'extraviada',
+  'em_busca',
+  'encontrada',
+  'busca_encerrada',
   'endereco_nao_localizado',
   'devolvendo_ao_remetente',
   'devolvida',
@@ -34,12 +37,29 @@ export const STATE_MESSAGES = {
   saiu_para_entrega: 'A carta saiu para entrega.',
   entregue: 'A correspondência foi entregue.',
   extraviada: 'Infelizmente, sua carta parece ter se perdido no caminho.',
+  em_busca: 'A agência abriu uma busca pela sua correspondência. Ela pode levar alguns dias.',
+  encontrada: 'Boa notícia: sua carta foi encontrada e retomou o caminho.',
+  busca_encerrada: 'A busca foi encerrada por enquanto. A carta ainda não foi localizada.',
   endereco_nao_localizado: 'O endereço não foi localizado. A carta está retornando.',
   devolvendo_ao_remetente: 'A correspondência está voltando para o remetente.',
   devolvida: 'A carta retornou ao remetente e pode ser reenviada.',
 };
 
 export const LOST_LETTER_CHANCE = 0.03; // 3%
+
+// ---------------------------------------------------------------
+// Busca por carta extraviada (resgate)
+//
+// O extravio não é o fim: o remetente pode pedir à agência uma
+// busca pela carta. A ideia não é punir ninguém, é ensinar que
+// a espera também pode trazer paz — por isso a chance de
+// encontrar é alta e há mais de uma tentativa.
+// ---------------------------------------------------------------
+export const RESCUE_COST = 30;          // gemas por busca
+export const RESCUE_MAX_ATTEMPTS = 3;   // tentativas por carta
+export const RESCUE_FOUND_CHANCE = 0.95; // 95% de encontrar em cada busca
+export const RESCUE_MIN_DAYS = 2;       // duração da busca: 2 a 4 dias
+export const RESCUE_MAX_DAYS = 4;
 
 export function buildDisplayAddress({ street, number, city, complement }) {
   const s = String(street || '').trim().replace(/\s+/g, ' ');
