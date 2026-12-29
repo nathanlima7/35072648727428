@@ -320,14 +320,15 @@ router.post('/execute', async (req, res, next) => {
         const entregues = stats.find(s => s.status === 'entregue')?._count.id || 0;
         const devolvidas = stats.find(s => s.status === 'devolvida')?._count.id || 0;
         const extraviadas = stats.find(s => s.status === 'extraviada')?._count.id || 0;
+        const emBusca = stats.find(s => s.status === 'em_busca')?._count.id || 0;
         const pendentes = stats.reduce((acc, curr) => {
-          if (!['entregue', 'devolvida', 'extraviada', 'endereco_nao_localizado'].includes(curr.status)) {
+          if (!['entregue', 'devolvida', 'extraviada', 'busca_encerrada', 'endereco_nao_localizado'].includes(curr.status)) {
             return acc + curr._count.id;
           }
           return acc;
         }, 0);
 
-        return `${entregues} entregues, ${pendentes} em trânsito, ${devolvidas} devolvidas, ${extraviadas} extraviadas`;
+        return `${entregues} entregues, ${pendentes} em trânsito, ${devolvidas} devolvidas, ${extraviadas} extraviadas, ${emBusca} em busca`;
       };
 
       return res.json({ 
