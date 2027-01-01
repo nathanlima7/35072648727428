@@ -375,7 +375,7 @@ router.get('/:id', async (req, res, next) => {
     const letter = await prisma.letter.findUnique({
       where: { id: req.params.id },
       include: {
-        stamps: { include: { stamp: true } }, 
+        stamps: true,
         sender: { select: { id: true, username: true, displayAddress: true } },
         recipient: { select: { id: true, username: true, displayAddress: true } },
         events: { orderBy: { createdAt: 'asc' } },
@@ -410,12 +410,10 @@ router.get('/:id', async (req, res, next) => {
       attachedImage: canRead ? letter.attachedImage : null, // <--- A CORREÇÃO ESTÁ AQUI
       canRead,
       read: letter.reads.length > 0,
-      stamps: letter.stamps.map(ls => ({
-        id: ls.stamp.id,
-        name: ls.stamp.name,
-        imagePath: ls.stamp.imagePath,
-        quantity: ls.quantity,
-      })),
+      // Usa o retrato do selo gravado na carta (letterStamp), não a
+      // relação com o catálogo: se o selo foi apagado/desvinculado,
+      // ls.stamp vem null e a carta inteira deixava de abrir.
+      stamps: letter.stamps.map(serializeStamp),
       events: letter.events.map(ev => ({
         status: ev.status,
         message: ev.message,
